@@ -36,7 +36,10 @@ concurrency:
 
 jobs:
   alertas:
-    if: github.event.schedule != '17 6 1 * *'
+    # El cron NO envía nada hasta que crees la variable de repo SCHEDULE_ENABLED = true
+    # (Settings > Secrets and variables > Actions > Variables). Las ejecuciones manuales
+    # (workflow_dispatch) funcionan siempre.
+    if: ${{ github.event.schedule != '17 6 1 * *' && (github.event_name != 'schedule' || vars.SCHEDULE_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
