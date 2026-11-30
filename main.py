@@ -538,12 +538,12 @@ def aemet_key_message(expiry: dt.datetime, now: dt.datetime, stage: int) -> str:
         return (
             f"🔑 La clave de AEMET OpenData CADUCÓ el {when}. La vía API ya no funciona; los avisos de AEMET "
             f"siguen llegando por RSS (no usa clave). Genera una nueva en "
-            f"https://opendata.aemet.es/centrodedescargas/altaUsuario y ponla en AEMET_API_KEY."
+            f"https://opendata.aemet.es/centrodedescargas/altaUsuario (solo pide tu email; la clave llega por correo) y pégala en el secret AEMET_API_KEY de GitHub: https://github.com/iverolibros-project/weather-alert-actions/settings/secrets/actions"
         )
     days = max(0, int((expiry - now).total_seconds() // 86400))
     return (
         f"🔑 La clave de AEMET OpenData caduca en {days} día(s) (el {when}). Solicita una nueva en "
-        f"https://opendata.aemet.es/centrodedescargas/altaUsuario y actualiza AEMET_API_KEY en el .env "
+        f"https://opendata.aemet.es/centrodedescargas/altaUsuario (solo pide tu email; la clave llega por correo) y pégala en el secret AEMET_API_KEY de GitHub: https://github.com/iverolibros-project/weather-alert-actions/settings/secrets/actions "
         f"antes de esa fecha. Hasta entonces todo sigue funcionando."
     )
 
