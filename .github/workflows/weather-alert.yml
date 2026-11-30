@@ -26,6 +26,10 @@ on:
         description: 'Solo registrar en el log, sin enviar a Telegram'
         type: boolean
         default: true
+      probar_telegram:
+        description: 'Enviar un mensaje de prueba a Telegram (valida token y chat_id)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +73,16 @@ jobs:
           path: state
           key: weather-state-${{ github.run_id }}
           restore-keys: weather-state-
+
+      - name: Prueba de Telegram
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.probar_telegram }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=✅ Prueba desde GitHub Actions (weather-alert)" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage")
+          echo "Telegram respondió HTTP $code"
+          [ "$code" = "200" ]
 
       - name: Ejecutar weather-alert
         run: |
