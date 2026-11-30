@@ -1,0 +1,6 @@
+.env
+*.env
+.last_alert_state.json
+state/
+__pycache__/
+venv/

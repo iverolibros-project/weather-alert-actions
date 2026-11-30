@@ -1,0 +1,109 @@
+# weather-alert en GitHub Actions (opción B: sin tarjeta, sin servidor).
+#
+# ESTA ES UNA PLANTILLA. NO la actives en el repo privado `automations`: gastaría la cuota
+# de minutos privada. Va en un repo PÚBLICO aparte (ver README.md de esta carpeta), en
+# .github/workflows/weather-alert.yml, con main.py, notify.py y requirements.txt en la raíz.
+#
+# Secrets (Settings > Secrets and variables > Actions > New repository secret):
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID   (obligatorios)
+#   AEMET_API_KEY                           (opcional; sin ella solo funciona la vía RSS)
+#   HEALTHCHECK_URL                         (opcional; URL de ping de healthchecks.io)
+#
+# Limitaciones conocidas de `schedule` (documentadas por GitHub):
+#   - intervalo mínimo 5 min; puede retrasarse bajo carga y, si la carga es alta, descartarse;
+#   - en repos públicos se desactiva tras 60 días sin actividad del repositorio.
+# Por eso: minutos desfasados (evita el :00), keepalive mensual y latido a healthchecks.io.
+
+name: weather-alert
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '17 6 1 * *'            # mantenimiento mensual (keepalive)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Solo registrar en el log, sin enviar a Telegram'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weather-alert
+  cancel-in-progress: false
+
+jobs:
+  alertas:
+    if: github.event.schedule != '17 6 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      AEMET_API_KEY: ${{ secrets.AEMET_API_KEY }}
+      HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+      STATE_FILE: ${{ github.workspace }}/state/.last_alert_state.json
+      # En Actions no compensa esperar 2 min entre el mensaje RSS y el de la API.
+      AEMET_SOURCE_STAGGER_SECONDS: '15'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Restaurar estado (deduplicación de avisos)
+        run: mkdir -p state
+      - uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: weather-state-${{ github.run_id }}
+          restore-keys: weather-state-
+
+      - name: Ejecutar weather-alert
+        run: |
+          set +e
+          if [ "$DRY_RUN" = "true" ]; then python main.py --dry-run; else python main.py; fi
+          code=$?
+          set -e
+          echo "main.py terminó con código $code"
+          # 1 = alguna fuente falló en esta ejecución. Ya se avisa por Telegram si persiste,
+          # así que no se marca el job como fallido (evita correos de GitHub en cada fallo puntual).
+          if [ "$code" -eq 1 ]; then
+            echo "::warning::Alguna fuente falló en esta ejecución"
+            exit 0
+          fi
+          exit "$code"
+
+      - name: Guardar estado
+        if: ${{ always() && env.DRY_RUN != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: weather-state-${{ github.run_id }}
+
+      - name: Latido a healthchecks.io
+        if: ${{ success() && env.DRY_RUN != 'true' && env.HEALTHCHECK_URL != '' }}
+        run: curl -fsS -m 10 --retry 3 -o /dev/null "$HEALTHCHECK_URL"
+
+  keepalive:
+    if: github.event_name == 'schedule' && github.event.schedule == '17 6 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit vacío para contar como actividad del repositorio
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive mensual"
+          git push
