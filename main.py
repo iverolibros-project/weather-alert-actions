@@ -187,7 +187,6 @@ class Config:
     aemet_obs_radius_km: float = 60.0  # solo estaciones a menos de esta distancia de algún punto vigilado
     aemet_obs_rain_1h_mm: float = 30.0
     aemet_obs_rain_12h_mm: float = 100.0
-    aemet_obs_rain_24h_mm: float = 150.0
     aemet_obs_max_staleness_minutes: float = 180.0  # AEMET publica con retraso; más viejo que esto => degradada
 
 
@@ -281,7 +280,6 @@ def load_config() -> Config:
         aemet_obs_radius_km=float(_get_env("AEMET_OBS_RADIUS_KM", default="60", required=False)),
         aemet_obs_rain_1h_mm=float(_get_env("AEMET_OBS_RAIN_1H_MM", default="30", required=False)),
         aemet_obs_rain_12h_mm=float(_get_env("AEMET_OBS_RAIN_12H_MM", default="100", required=False)),
-        aemet_obs_rain_24h_mm=float(_get_env("AEMET_OBS_RAIN_24H_MM", default="150", required=False)),
         aemet_obs_max_staleness_minutes=float(_get_env("AEMET_OBS_MAX_STALENESS_MINUTES", default="180", required=False)),
     )
 
@@ -848,8 +846,7 @@ class AemetObsEstacion:
     lon: float
     lluvia_1h: Optional[float]
     lluvia_4h: Optional[float]
-    lluvia_12h: Optional[float]
-    lluvia_24h: Optional[float]
+    lluvia_12h: Optional[float]  # cota MÍNIMA: suma de las horas disponibles (AEMET da solo ~7-13 h de histórico)
     fecha: dt.datetime  # `fint` de la última lectura (UTC)
     subhoraria: bool = False  # la estación manda más de una lectura por hora (no se suman: se usa la última de cada hora)
     horas: int = 0  # nº de horas distintas con lectura (diagnóstico de huecos / profundidad del histórico)
@@ -866,13 +863,13 @@ def _parse_aemet_fint(raw: object) -> Optional[dt.datetime]:
 
 
 def _window_sum(by_hour: Dict[dt.datetime, Optional[float]], newest_hour: dt.datetime, hours: int) -> Optional[float]:
-    """Suma de los mm de las `hours` horas que terminan en `newest_hour`; exige >= 80 % de horas con dato
-    (si no, None: mejor "no sé" que un acumulado inventado por huecos)."""
-    values = [by_hour.get(newest_hour - dt.timedelta(hours=i)) for i in range(hours)]
-    present = [v for v in values if v is not None]
-    if len(present) < max(1, -(-hours * 4 // 5)):  # ceil(0.8 * hours)
-        return None
-    return float(sum(present))
+    """Suma de los mm de las `hours` horas que terminan en `newest_hour`, con las horas que haya.
+
+    Es una cota MÍNIMA de lo llovido (la lluvia no es negativa, así que faltar horas solo puede
+    quedarse corto, nunca inventar lluvia): sirve para alertar sin falsos positivos. None si no
+    hay ninguna hora con dato."""
+    present = [v for v in (by_hour.get(newest_hour - dt.timedelta(hours=i)) for i in range(hours)) if v is not None]
+    return float(sum(present)) if present else None
 
 
 def parse_aemet_observaciones(records: object) -> List[AemetObsEstacion]:
@@ -922,7 +919,6 @@ def parse_aemet_observaciones(records: object) -> List[AemetObsEstacion]:
                 lluvia_1h=hourly[newest_hour],
                 lluvia_4h=_window_sum(hourly, newest_hour, 4),
                 lluvia_12h=_window_sum(hourly, newest_hour, 12),
-                lluvia_24h=_window_sum(hourly, newest_hour, 24),
                 fecha=by_hour[newest_hour][0],
                 subhoraria=subhoraria,
                 horas=len(hourly),
@@ -1006,12 +1002,12 @@ def find_aemet_obs_alerts(
             hits.append(("1 h", e.lluvia_1h))
         if e.lluvia_12h is not None and e.lluvia_12h >= cfg.aemet_obs_rain_12h_mm:
             hits.append(("12 h", e.lluvia_12h))
-        if e.lluvia_24h is not None and e.lluvia_24h >= cfg.aemet_obs_rain_24h_mm:
-            hits.append(("24 h", e.lluvia_24h))
         if not hits:
             continue
         signature = "|".join(w for w, _ in hits)  # solo QUÉ ventanas superan umbral, no los mm exactos
-        measured = ", ".join(f"{v:.0f} mm en {w}" for w, v in hits)
+        measured = ", ".join(
+            f"{'al menos ' if w == '12 h' and e.horas < 10 else ''}{v:.0f} mm en {w}" for w, v in hits
+        )
         line = (
             f"🌧️ {html.escape(e.nombre)} (a {km:.0f} km de {html.escape(point)}): {measured}, "
             f"medido {_format_local(e.fecha)}"
@@ -1683,13 +1679,13 @@ def run(cfg: Config, *, dry_run: bool) -> int:
                 obs_alerts = find_aemet_obs_alerts(obs_near, cfg)
                 with_rain = [t for t in obs_near if t[0].lluvia_1h is not None]
                 max_1h = max((t for t in obs_near if t[0].lluvia_1h is not None), key=lambda t: t[0].lluvia_1h, default=None)
-                max_24h = max((t for t in obs_near if t[0].lluvia_24h is not None), key=lambda t: t[0].lluvia_24h, default=None)
+                max_12h = max((t for t in obs_near if t[0].lluvia_12h is not None), key=lambda t: t[0].lluvia_12h, default=None)
                 newest = max(e.fecha for e, _, _ in obs_near)
                 n_sub = sum(1 for e, _, _ in obs_near if e.subhoraria)
                 obs_summary = (
                     f"{len(obs_near)} estaciones cercanas de {len(obs_all)} ({len(with_rain)} con pluviómetro), "
                     f"máx 1 h: {f'{max_1h[0].lluvia_1h:.1f} mm ({max_1h[0].nombre})' if max_1h else 'sin dato'}, "
-                    f"máx 24 h: {f'{max_24h[0].lluvia_24h:.1f} mm ({max_24h[0].nombre})' if max_24h else 'sin dato'}, "
+                    f"máx 12 h: {f'{max_12h[0].lluvia_12h:.1f} mm ({max_12h[0].nombre})' if max_12h else 'sin dato'}, "
                     f"horas de datos por estación: {min(e.horas for e, _, _ in obs_near)}-{max(e.horas for e, _, _ in obs_near)}, "
                     f"dato de hace {int((now - newest).total_seconds() / 60)} min, "
                     f"{len(obs_alerts)} sobre umbral{obs_tag}"
