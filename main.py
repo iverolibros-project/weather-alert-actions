@@ -852,6 +852,7 @@ class AemetObsEstacion:
     lluvia_24h: Optional[float]
     fecha: dt.datetime  # `fint` de la última lectura (UTC)
     subhoraria: bool = False  # la estación manda más de una lectura por hora (no se suman: se usa la última de cada hora)
+    horas: int = 0  # nº de horas distintas con lectura (diagnóstico de huecos / profundidad del histórico)
 
 
 def _parse_aemet_fint(raw: object) -> Optional[dt.datetime]:
@@ -924,6 +925,7 @@ def parse_aemet_observaciones(records: object) -> List[AemetObsEstacion]:
                 lluvia_24h=_window_sum(hourly, newest_hour, 24),
                 fecha=by_hour[newest_hour][0],
                 subhoraria=subhoraria,
+                horas=len(hourly),
             )
         )
     if not out:
@@ -1688,6 +1690,7 @@ def run(cfg: Config, *, dry_run: bool) -> int:
                     f"{len(obs_near)} estaciones cercanas de {len(obs_all)} ({len(with_rain)} con pluviómetro), "
                     f"máx 1 h: {f'{max_1h[0].lluvia_1h:.1f} mm ({max_1h[0].nombre})' if max_1h else 'sin dato'}, "
                     f"máx 24 h: {f'{max_24h[0].lluvia_24h:.1f} mm ({max_24h[0].nombre})' if max_24h else 'sin dato'}, "
+                    f"horas de datos por estación: {min(e.horas for e, _, _ in obs_near)}-{max(e.horas for e, _, _ in obs_near)}, "
                     f"dato de hace {int((now - newest).total_seconds() / 60)} min, "
                     f"{len(obs_alerts)} sobre umbral{obs_tag}"
                     + (f", {n_sub} con lecturas sub-horarias" if n_sub else "")
