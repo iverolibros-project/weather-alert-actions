@@ -180,6 +180,15 @@ class Config:
     saih_embalse_fill_pct: float = 90.0
     saih_embalse_fill_crit_pct: float = 98.0
     saih_user_agent: str = "weather-alert/1.0 (alertas personales; contacto: el propietario del bot)"
+    # AEMET observaciones (estaciones meteorológicas, lluvia MEDIDA; usa la misma AEMET_API_KEY).
+    # "off" = no se consulta; "log" = se consulta y se resume en el log, SIN avisar (modo de
+    # validación); "notify" = además avisa por Telegram. Umbrales orientativos SIN calibrar.
+    aemet_obs_mode: str = "log"
+    aemet_obs_radius_km: float = 60.0  # solo estaciones a menos de esta distancia de algún punto vigilado
+    aemet_obs_rain_1h_mm: float = 30.0
+    aemet_obs_rain_12h_mm: float = 100.0
+    aemet_obs_rain_24h_mm: float = 150.0
+    aemet_obs_max_staleness_minutes: float = 180.0  # AEMET publica con retraso; más viejo que esto => degradada
 
 
 class ConfigError(RuntimeError):
@@ -194,6 +203,16 @@ def _parse_caudal_level(raw: str) -> str:
     if level not in _CAUDAL_LEVELS:
         raise RuntimeError(f"SAIH_CAUDAL_MIN_LEVEL debe ser uno de {', '.join(_CAUDAL_LEVELS)} (recibido: {raw!r})")
     return level
+
+
+_AEMET_OBS_MODES = ("off", "log", "notify")
+
+
+def _parse_obs_mode(raw: str) -> str:
+    mode = raw.strip().lower()
+    if mode not in _AEMET_OBS_MODES:
+        raise ConfigError(f"AEMET_OBS_MODE debe ser uno de {', '.join(_AEMET_OBS_MODES)} (recibido: {raw!r})")
+    return mode
 
 
 def _get_env(name: str, *, required: bool = True, default: Optional[str] = None) -> str:
@@ -258,6 +277,12 @@ def load_config() -> Config:
             default="weather-alert/1.0 (alertas personales; contacto: el propietario del bot)",
             required=False,
         ),
+        aemet_obs_mode=_parse_obs_mode(_get_env("AEMET_OBS_MODE", default="log", required=False)),
+        aemet_obs_radius_km=float(_get_env("AEMET_OBS_RADIUS_KM", default="60", required=False)),
+        aemet_obs_rain_1h_mm=float(_get_env("AEMET_OBS_RAIN_1H_MM", default="30", required=False)),
+        aemet_obs_rain_12h_mm=float(_get_env("AEMET_OBS_RAIN_12H_MM", default="100", required=False)),
+        aemet_obs_rain_24h_mm=float(_get_env("AEMET_OBS_RAIN_24H_MM", default="150", required=False)),
+        aemet_obs_max_staleness_minutes=float(_get_env("AEMET_OBS_MAX_STALENESS_MINUTES", default="180", required=False)),
     )
 
 
@@ -807,6 +832,192 @@ def find_saih_alerts(estaciones: List[SaihEstacion], cfg: Config) -> Dict[str, T
     return out
 
 
+# --- AEMET observaciones: lluvia MEDIDA en estaciones meteorológicas (API OpenData, misma
+# clave que los avisos). Complementa al SAIH (desactivado): lo que ya ha caído, no una
+# previsión. Endpoint convencional/todas: ~24 h de datos horarios por estación; `prec` = mm
+# acumulados en la hora que termina en `fint` (UTC según la documentación de AEMET; el log
+# de cada ejecución muestra la edad del dato para poder comprobarlo). ---
+_AEMET_OBS_URL = "https://opendata.aemet.es/opendata/api/observacion/convencional/todas"
+
+
+@dataclass(frozen=True)
+class AemetObsEstacion:
+    id: str
+    nombre: str
+    lat: float
+    lon: float
+    lluvia_1h: Optional[float]
+    lluvia_4h: Optional[float]
+    lluvia_12h: Optional[float]
+    lluvia_24h: Optional[float]
+    fecha: dt.datetime  # `fint` de la última lectura (UTC)
+    subhoraria: bool = False  # la estación manda más de una lectura por hora (no se suman: se usa la última de cada hora)
+
+
+def _parse_aemet_fint(raw: object) -> Optional[dt.datetime]:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=dt.timezone.utc)
+
+
+def _window_sum(by_hour: Dict[dt.datetime, Optional[float]], newest_hour: dt.datetime, hours: int) -> Optional[float]:
+    """Suma de los mm de las `hours` horas que terminan en `newest_hour`; exige >= 80 % de horas con dato
+    (si no, None: mejor "no sé" que un acumulado inventado por huecos)."""
+    values = [by_hour.get(newest_hour - dt.timedelta(hours=i)) for i in range(hours)]
+    present = [v for v in values if v is not None]
+    if len(present) < max(1, -(-hours * 4 // 5)):  # ceil(0.8 * hours)
+        return None
+    return float(sum(present))
+
+
+def parse_aemet_observaciones(records: object) -> List[AemetObsEstacion]:
+    """Agrupa las lecturas de `observacion/convencional/todas` por estación y calcula la lluvia
+    de 1/4/12/24 h. Lanza ValueError si la estructura no es la esperada o no hay ninguna
+    estación con coordenadas y fecha (nunca devuelve una lista vacía que parecería "sin lluvia")."""
+    if not isinstance(records, list) or not records:
+        raise ValueError("el listado de observaciones no es una lista o está vacío")
+    grouped: Dict[str, List[dict]] = {}
+    for r in records:
+        if isinstance(r, dict) and r.get("idema"):
+            grouped.setdefault(str(r["idema"]), []).append(r)
+
+    out: List[AemetObsEstacion] = []
+    for idema, rows in grouped.items():
+        lat, lon, nombre = None, None, ""
+        by_hour: Dict[dt.datetime, Tuple[dt.datetime, Optional[float]]] = {}  # hora -> (fint, prec) de la última lectura
+        subhoraria = False
+        for r in rows:
+            fint = _parse_aemet_fint(r.get("fint"))
+            if fint is None:
+                continue
+            lat = _num(r.get("lat")) if lat is None else lat
+            lon = _num(r.get("lon")) if lon is None else lon
+            nombre = nombre or str(r.get("ubi") or "")
+            prec = _num(r.get("prec"))
+            if prec is not None and prec < 0:  # códigos de "dato no válido"
+                prec = None
+            hour = fint.replace(minute=0, second=0, microsecond=0)
+            if fint.minute or fint.second:
+                hour = hour + dt.timedelta(hours=1)  # lectura a y 20, 40...: cuenta para la hora que termina
+            prev = by_hour.get(hour)
+            if prev is not None and prev[0] != fint:
+                subhoraria = True
+            if prev is None or fint >= prev[0]:
+                by_hour[hour] = (fint, prec)
+        if lat is None or lon is None or not by_hour:
+            continue
+        hourly = {h: p for h, (_, p) in by_hour.items()}
+        newest_hour = max(hourly)
+        out.append(
+            AemetObsEstacion(
+                id=idema,
+                nombre=nombre or idema,
+                lat=lat,
+                lon=lon,
+                lluvia_1h=hourly[newest_hour],
+                lluvia_4h=_window_sum(hourly, newest_hour, 4),
+                lluvia_12h=_window_sum(hourly, newest_hour, 12),
+                lluvia_24h=_window_sum(hourly, newest_hour, 24),
+                fecha=by_hour[newest_hour][0],
+                subhoraria=subhoraria,
+            )
+        )
+    if not out:
+        raise ValueError("ninguna estación con coordenadas y fecha en el listado de observaciones")
+    return out
+
+
+def fetch_aemet_observaciones(api_key: str) -> List[AemetObsEstacion]:
+    """Dos pasos, como el resto de la API de AEMET: un JSON con la URL de los datos y luego los datos."""
+    meta_response = requests.get(_AEMET_OBS_URL, params={"api_key": api_key}, timeout=20)
+    meta_response.raise_for_status()
+    meta = meta_response.json()
+    data_url = meta.get("datos") if isinstance(meta, dict) else None
+    if not data_url:
+        detail = meta.get("descripcion") if isinstance(meta, dict) else None
+        raise ValueError(f"AEMET no devolvió la URL de datos de observaciones ({_redact(detail or meta)})")
+    data_response = requests.get(data_url, timeout=60)
+    data_response.raise_for_status()
+    raw = data_response.content
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")  # AEMET a veces sirve ISO-8859-1
+    try:
+        records = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"observaciones de AEMET no son JSON válido: {exc}") from exc
+    return parse_aemet_observaciones(records)
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    from math import asin, cos, radians, sin, sqrt
+
+    dlat, dlon = radians(lat2 - lat1), radians(lon2 - lon1)
+    a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    return 2 * 6371.0 * asin(sqrt(a))
+
+
+def select_obs_near_points(
+    estaciones: List[AemetObsEstacion], points: List[Tuple[str, float, float]], radius_km: float
+) -> List[Tuple[AemetObsEstacion, float, str]]:
+    """Estaciones a <= radius_km de algún punto vigilado: [(estación, km, nombre corto del punto más cercano)]."""
+    near: List[Tuple[AemetObsEstacion, float, str]] = []
+    for e in estaciones:
+        best: Optional[Tuple[float, str]] = None
+        for name, plat, plon in points:
+            d = _haversine_km(e.lat, e.lon, plat, plon)
+            if best is None or d < best[0]:
+                best = (d, name.split(" (")[0])
+        if best is not None and best[0] <= radius_km:
+            near.append((e, best[0], best[1]))
+    return near
+
+
+def aemet_obs_freshness_problem(
+    estaciones: List[AemetObsEstacion], now: dt.datetime, max_minutes: float
+) -> Optional[str]:
+    """Responde pero no está al día (o las fechas no cuadran con la hora UTC supuesta)."""
+    if not estaciones:
+        return "ninguna estación cercana a los puntos vigilados"
+    newest = max(e.fecha for e in estaciones)
+    age = (now - newest).total_seconds() / 60.0
+    if age < -15:
+        return f"las fechas de las lecturas están {int(-age)} min en el futuro (¿zona horaria distinta de UTC?)"
+    if age > max_minutes:
+        return f"el dato más reciente tiene {int(age)} min de antigüedad (máximo tolerado: {int(max_minutes)})"
+    return None
+
+
+def find_aemet_obs_alerts(
+    near: List[Tuple[AemetObsEstacion, float, str]], cfg: Config
+) -> Dict[str, Tuple[str, str, float]]:
+    """{id_estación: (firma, línea, intensidad)} para las estaciones sobre algún umbral medido."""
+    out: Dict[str, Tuple[str, str, float]] = {}
+    for e, km, point in near:
+        hits: List[Tuple[str, float]] = []
+        if e.lluvia_1h is not None and e.lluvia_1h >= cfg.aemet_obs_rain_1h_mm:
+            hits.append(("1 h", e.lluvia_1h))
+        if e.lluvia_12h is not None and e.lluvia_12h >= cfg.aemet_obs_rain_12h_mm:
+            hits.append(("12 h", e.lluvia_12h))
+        if e.lluvia_24h is not None and e.lluvia_24h >= cfg.aemet_obs_rain_24h_mm:
+            hits.append(("24 h", e.lluvia_24h))
+        if not hits:
+            continue
+        signature = "|".join(w for w, _ in hits)  # solo QUÉ ventanas superan umbral, no los mm exactos
+        measured = ", ".join(f"{v:.0f} mm en {w}" for w, v in hits)
+        line = (
+            f"🌧️ {html.escape(e.nombre)} (a {km:.0f} km de {html.escape(point)}): {measured}, "
+            f"medido {_format_local(e.fecha)}"
+        )
+        out[e.id] = (signature, line, max(v for _, v in hits))
+    return out
+
+
 _SAIH_CAUDALES_URL = "https://saih.chj.es/mapa-aforos"
 _SAIH_CAUDALES_MARKER = "let aforos ="
 # Si una estación en alerta baja de este % del umbral mínimo, se considera pasada: evita
@@ -1088,6 +1299,7 @@ def _load_state(state_file: Path) -> dict:
     data.setdefault("saih", {})
     data.setdefault("saih_caudales", {})
     data.setdefault("saih_embalses", {})
+    data.setdefault("aemet_obs", {})
     data.setdefault("aemet_key", {})
     data.setdefault("aemet", {}).setdefault("rss", {})
     data["aemet"].setdefault("api", {})
@@ -1137,6 +1349,7 @@ _SOURCE_LABELS = {
     "aemet_api": "AEMET API",
     "open_meteo": "Open-Meteo (previsión)",
     "open_meteo_flood": "Open-Meteo (caudales)",
+    "aemet_obs": "AEMET observaciones (lluvia medida)",
     "saih_lluvia": "SAIH Júcar (lluvia medida)",
     "saih_caudales": "SAIH Júcar (caudales medidos)",
     "saih_embalses": "SAIH Júcar (embalses)",
@@ -1437,6 +1650,64 @@ def run(cfg: Config, *, dry_run: bool) -> int:
         # Aún no toca: se conserva el estado de puntos tal cual (ni fetch ni reenvío).
         new_state["points"] = old_state["points"]
 
+    # --- AEMET observaciones (estaciones): lluvia MEDIDA, misma clave que los avisos. En modo
+    # "log" solo se resume en el log (para validar zona horaria y cobertura antes de avisar);
+    # en "notify" avisa por Telegram y cuenta como fuente (aviso si cae 3 veces seguidas). ---
+    obs_lines: List[str] = []
+    obs_summary = "desactivadas (sin AEMET_API_KEY)" if not cfg.aemet_api_key else "desactivadas (AEMET_OBS_MODE=off)"
+    new_state["aemet_obs"] = old_state["aemet_obs"]
+    if cfg.aemet_api_key and cfg.aemet_obs_mode != "off":
+        obs_notify = cfg.aemet_obs_mode == "notify"
+        obs_tag = "" if obs_notify else " [solo log]"
+        try:
+            obs_all = fetch_aemet_observaciones(cfg.aemet_api_key)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("No se pudieron consultar/parsear las observaciones de AEMET: %s", _redact(exc))
+            if key_expired:
+                obs_summary = "CLAVE CADUCADA"
+            else:
+                obs_summary = f"FALLÓ (ver aviso){obs_tag}"
+            if obs_notify and not key_expired:  # con la clave caducada ya avisa la fuente "AEMET API"
+                record_health("aemet_obs", _redact(exc))
+        else:
+            obs_near = select_obs_near_points(obs_all, cfg.points, cfg.aemet_obs_radius_km)
+            stale = aemet_obs_freshness_problem([e for e, _, _ in obs_near], now, cfg.aemet_obs_max_staleness_minutes)
+            if obs_notify:
+                record_health("aemet_obs", stale)
+            if stale:
+                logger.warning("AEMET observaciones con datos no válidos/actualizados: %s", stale)
+                obs_summary = f"{len(obs_all)} estaciones en total, datos NO válidos ({stale}){obs_tag}"
+            else:
+                obs_alerts = find_aemet_obs_alerts(obs_near, cfg)
+                with_rain = [t for t in obs_near if t[0].lluvia_1h is not None]
+                max_1h = max((t for t in obs_near if t[0].lluvia_1h is not None), key=lambda t: t[0].lluvia_1h, default=None)
+                max_24h = max((t for t in obs_near if t[0].lluvia_24h is not None), key=lambda t: t[0].lluvia_24h, default=None)
+                newest = max(e.fecha for e, _, _ in obs_near)
+                n_sub = sum(1 for e, _, _ in obs_near if e.subhoraria)
+                obs_summary = (
+                    f"{len(obs_near)} estaciones cercanas de {len(obs_all)} ({len(with_rain)} con pluviómetro), "
+                    f"máx 1 h: {f'{max_1h[0].lluvia_1h:.1f} mm ({max_1h[0].nombre})' if max_1h else 'sin dato'}, "
+                    f"máx 24 h: {f'{max_24h[0].lluvia_24h:.1f} mm ({max_24h[0].nombre})' if max_24h else 'sin dato'}, "
+                    f"dato de hace {int((now - newest).total_seconds() / 60)} min, "
+                    f"{len(obs_alerts)} sobre umbral{obs_tag}"
+                    + (f", {n_sub} con lecturas sub-horarias" if n_sub else "")
+                )
+                if obs_notify:
+                    new_obs: Dict[str, str] = {}
+                    fresh_obs: List[Tuple[float, str]] = []
+                    for sid, (signature, line, intensity) in obs_alerts.items():
+                        new_obs[sid] = signature
+                        if old_state["aemet_obs"].get(sid) != signature:
+                            fresh_obs.append((intensity, line))
+                    fresh_obs.sort(key=lambda x: x[0], reverse=True)
+                    obs_lines = [line for _, line in fresh_obs[:10]]
+                    if len(fresh_obs) > 10:
+                        obs_lines.append(f"… y {len(fresh_obs) - 10} estaciones más sobre umbral")
+                    new_state["aemet_obs"] = new_obs
+                else:
+                    for _, line, _ in sorted(obs_alerts.values(), key=lambda v: v[2], reverse=True)[:10]:
+                        logger.info("AEMET observaciones (solo log) sobre umbral: %s", line)
+
     # --- Envío: RSS primero, luego (tras un margen) la vía API, luego los puntos,
     # y por último el estado de las fuentes. Mensajes separados a propósito, para
     # poder comparar que ambas fuentes de AEMET categorizan igual una misma
@@ -1452,6 +1723,11 @@ def run(cfg: Config, *, dry_run: bool) -> int:
         ok = _notify_or_log(cfg, _build_message("Aviso AEMET — vía API", api_messages, now), dry_run)
         if not ok and not dry_run:
             new_state["aemet"]["api"] = old_state["aemet"]["api"]
+
+    if obs_lines:
+        ok = _notify_or_log(cfg, _build_message("Lluvia medida — AEMET (estaciones)", obs_lines, now), dry_run)
+        if not ok and not dry_run:
+            new_state["aemet_obs"] = old_state["aemet_obs"]
 
     if saih_lines:
         ok = _notify_or_log(cfg, _build_message("Lluvia medida — SAIH Júcar", saih_lines, now), dry_run)
@@ -1500,7 +1776,7 @@ def run(cfg: Config, *, dry_run: bool) -> int:
             f"modelos con datos: {', '.join(sorted(models_with_data)) or 'ninguno'}, {flood_txt}"
         )
     logger.info(
-        "Ejecución completada | AEMET RSS: %d avisos vistos%s, %d a notificar | AEMET API: %s | SAIH lluvia: %s | SAIH caudales: %s | SAIH embalses: %s | Open-Meteo: %s | "
+        "Ejecución completada | AEMET RSS: %d avisos vistos%s, %d a notificar | AEMET API: %s | SAIH lluvia: %s | SAIH caudales: %s | SAIH embalses: %s | AEMET observaciones: %s | Open-Meteo: %s | "
         "%d líneas de puntos a notificar | Fuentes con fallo en esta ejecución: %s",
         len(rss.avisos),
         f" (feeds caídos: {', '.join(sorted(rss.failed_scopes))})" if rss.failed else "",
@@ -1515,6 +1791,7 @@ def run(cfg: Config, *, dry_run: bool) -> int:
         saih_summary,
         caudal_summary,
         embalse_summary,
+        obs_summary,
         open_meteo_txt,
         len(new_point_lines),
         ", ".join(failures_this_run) or "ninguna",
