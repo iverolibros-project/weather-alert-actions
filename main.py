@@ -188,6 +188,10 @@ class Config:
     aemet_obs_rain_1h_mm: float = 30.0
     aemet_obs_rain_12h_mm: float = 100.0
     aemet_obs_max_staleness_minutes: float = 180.0  # AEMET publica con retraso; más viejo que esto => degradada
+    # Cadencia hacia AEMET (su API devuelve 429 si se abusa): los relojes externos pueden disparar el
+    # workflow cada ~3 min para que ALGUNA ejecución ocurra siempre, pero AEMET se consulta solo así:
+    aemet_api_interval_minutes: float = 10.0  # avisos (API)
+    aemet_obs_interval_minutes: float = 30.0  # observaciones: son datos horarios
 
 
 class ConfigError(RuntimeError):
@@ -281,6 +285,8 @@ def load_config() -> Config:
         aemet_obs_rain_1h_mm=float(_get_env("AEMET_OBS_RAIN_1H_MM", default="30", required=False)),
         aemet_obs_rain_12h_mm=float(_get_env("AEMET_OBS_RAIN_12H_MM", default="100", required=False)),
         aemet_obs_max_staleness_minutes=float(_get_env("AEMET_OBS_MAX_STALENESS_MINUTES", default="180", required=False)),
+        aemet_api_interval_minutes=float(_get_env("AEMET_API_INTERVAL_MINUTES", default="10", required=False)),
+        aemet_obs_interval_minutes=float(_get_env("AEMET_OBS_INTERVAL_MINUTES", default="30", required=False)),
     )
 
 
@@ -571,6 +577,36 @@ def aemet_key_message(expiry: dt.datetime, now: dt.datetime, stage: int) -> str:
     )
 
 
+def _aemet_get(url: str, **kwargs):
+    """requests.get con UN reintento si AEMET responde 429 (límite de peticiones por clave).
+
+    Espera lo que diga Retry-After (acotado a 1-15 s) o 5 s. Si el segundo intento también falla,
+    el llamador recibe la respuesta tal cual y su raise_for_status() la trata como fallo de la fuente."""
+    response = requests.get(url, **kwargs)
+    if getattr(response, "status_code", None) == 429:
+        try:
+            wait = float(response.headers.get("Retry-After", ""))
+        except (ValueError, AttributeError, TypeError):
+            wait = 5.0
+        wait = max(1.0, min(wait, 15.0))
+        logger.info("AEMET respondió 429 (demasiadas peticiones); reintento una vez en %.0f s", wait)
+        time.sleep(wait)
+        response = requests.get(url, **kwargs)
+    return response
+
+
+def _is_due(last_raw: Optional[str], now: dt.datetime, interval_minutes: float) -> bool:
+    """¿Toca consultar? Hay un margen del 15 % para que el jitter de los relojes (7 min / 10,0 min / 9,9 min...)
+    no retrase una consulta a la ejecución siguiente. Sin marca previa (o ilegible) => toca."""
+    if not last_raw:
+        return True
+    try:
+        elapsed = (now - dt.datetime.fromisoformat(last_raw)).total_seconds() / 60.0
+    except ValueError:
+        return True
+    return elapsed >= interval_minutes * 0.85
+
+
 def check_aemet_avisos_api(api_key: str) -> FetchResult:
     """Vía (b): todos los avisos activos vía la API oficial avisos_cap, sin filtrar por severidad.
 
@@ -579,7 +615,7 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
     color con la tabla oficial de AEMET (ver _CAP_SEVERITY_TO_COLOR).
     """
     try:
-        meta_response = requests.get(_AEMET_API_URL, params={"api_key": api_key}, timeout=15)
+        meta_response = _aemet_get(_AEMET_API_URL, params={"api_key": api_key}, timeout=15)
         meta_response.raise_for_status()
         meta = meta_response.json()
         data_url = meta.get("datos")
@@ -587,7 +623,7 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
             logger.warning("AEMET (vía API) no devolvió una URL de datos: %s", _redact(meta))
             return FetchResult(avisos=[], failed_scopes=frozenset({_ALL_SCOPES}))
 
-        data_response = requests.get(data_url, timeout=30)
+        data_response = _aemet_get(data_url, timeout=30)
         data_response.raise_for_status()
 
         avisos: List[AemetAviso] = []
@@ -931,14 +967,14 @@ def parse_aemet_observaciones(records: object) -> List[AemetObsEstacion]:
 
 def fetch_aemet_observaciones(api_key: str) -> List[AemetObsEstacion]:
     """Dos pasos, como el resto de la API de AEMET: un JSON con la URL de los datos y luego los datos."""
-    meta_response = requests.get(_AEMET_OBS_URL, params={"api_key": api_key}, timeout=20)
+    meta_response = _aemet_get(_AEMET_OBS_URL, params={"api_key": api_key}, timeout=20)
     meta_response.raise_for_status()
     meta = meta_response.json()
     data_url = meta.get("datos") if isinstance(meta, dict) else None
     if not data_url:
         detail = meta.get("descripcion") if isinstance(meta, dict) else None
         raise ValueError(f"AEMET no devolvió la URL de datos de observaciones ({_redact(detail or meta)})")
-    data_response = requests.get(data_url, timeout=60)
+    data_response = _aemet_get(data_url, timeout=60)
     data_response.raise_for_status()
     raw = data_response.content
     try:
@@ -1427,7 +1463,17 @@ def run(cfg: Config, *, dry_run: bool) -> int:
     key_expired = bool(key_expiry and now >= key_expiry)
 
     # --- AEMET vía API: solo si hay key; si no, se conserva el estado tal cual ---
-    if cfg.aemet_api_key:
+    api_skipped = bool(cfg.aemet_api_key) and not _is_due(
+        old_state.get("aemet_api_last_check"), now, cfg.aemet_api_interval_minutes
+    )
+    new_state["aemet_api_last_check"] = old_state.get("aemet_api_last_check")
+    if api_skipped:
+        # Aún no toca: no se consulta ni se toca la salud (un fallo cuenta UNA vez por intervalo, no por reloj).
+        api = FetchResult(avisos=[])
+        api_messages = []
+        new_state["aemet"]["api"] = old_state["aemet"]["api"]
+    elif cfg.aemet_api_key:
+        new_state["aemet_api_last_check"] = now.isoformat()  # también si falla: no se martillea una API que dice 429
         api = check_aemet_avisos_api(cfg.aemet_api_key)
         api_messages, new_state["aemet"]["api"] = _process_aemet_source(
             api.avisos,
@@ -1654,7 +1700,12 @@ def run(cfg: Config, *, dry_run: bool) -> int:
     obs_lines: List[str] = []
     obs_summary = "desactivadas (sin AEMET_API_KEY)" if not cfg.aemet_api_key else "desactivadas (AEMET_OBS_MODE=off)"
     new_state["aemet_obs"] = old_state["aemet_obs"]
-    if cfg.aemet_api_key and cfg.aemet_obs_mode != "off":
+    new_state["aemet_obs_last_check"] = old_state.get("aemet_obs_last_check")
+    obs_due = _is_due(old_state.get("aemet_obs_last_check"), now, cfg.aemet_obs_interval_minutes)
+    if cfg.aemet_api_key and cfg.aemet_obs_mode != "off" and not obs_due:
+        obs_summary = "omitidas (aún no toca, ver AEMET_OBS_INTERVAL_MINUTES)"
+    elif cfg.aemet_api_key and cfg.aemet_obs_mode != "off":
+        new_state["aemet_obs_last_check"] = now.isoformat()
         obs_notify = cfg.aemet_obs_mode == "notify"
         obs_tag = "" if obs_notify else " [solo log]"
         try:
@@ -1784,7 +1835,9 @@ def run(cfg: Config, *, dry_run: bool) -> int:
             f"{len(api.avisos)} avisos vistos{' (FALLÓ)' if api.failed else ''}, {len(api_messages)} a notificar"
             + (f", clave caduca en {int((key_expiry - now).total_seconds() // 86400)} d" if key_expiry and not key_expired else "")
             + (", CLAVE CADUCADA" if key_expired else "")
-            if cfg.aemet_api_key
+            if cfg.aemet_api_key and not api_skipped
+            else "omitido (aún no toca, ver AEMET_API_INTERVAL_MINUTES)"
+            if api_skipped
             else "desactivada (sin AEMET_API_KEY)"
         ),
         saih_summary,
