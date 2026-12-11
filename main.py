@@ -636,7 +636,15 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
                 if fileobj is None:
                     continue
                 root = ET.fromstring(fileobj.read())
-                for info in root.findall("cap:info", ns):
+                infos = root.findall("cap:info", ns)
+                # AEMET publica cada aviso dos veces en el mismo CAP: <info> en español y <info> en inglés
+                # (otro texto de <event>, así que se contaba como un aviso distinto y llegaba duplicado).
+                # Nos quedamos con el español; si un fichero no trajera ninguno, con todos (mejor duplicar que perder).
+                infos_es = [
+                    i for i in infos
+                    if (i.findtext("cap:language", default="", namespaces=ns) or "").strip().lower().startswith("es")
+                ]
+                for info in (infos_es or infos):
                     cap_severity = (info.findtext("cap:severity", default="", namespaces=ns) or "").lower()
                     event = info.findtext("cap:event", default="", namespaces=ns) or ""
                     area_desc = info.findtext("cap:area/cap:areaDesc", default="", namespaces=ns) or ""
@@ -687,7 +695,14 @@ def _process_aemet_source(
         return _ALL_SCOPES in failed_scopes or identity.split("::", 1)[0] in failed_scopes
 
     min_rank = _SEVERITY_ORDER.get(min_severity.lower(), _SEVERITY_ORDER["naranja"])
-    current_by_identity = {a.identity: a for a in avisos}
+    # Un mismo fenómeno+zona puede venir varias veces en la misma fuente con niveles distintos (p. ej. el RSS
+    # lista el naranja de hoy y un amarillo de otro día con idéntica identidad). Antes ganaba el ÚLTIMO de la
+    # lista, así que un amarillo posterior podía tapar al naranja y no se avisaba nunca. Ahora gana el MÁS GRAVE.
+    current_by_identity: Dict[str, AemetAviso] = {}
+    for a in avisos:
+        cur = current_by_identity.get(a.identity)
+        if cur is None or _SEVERITY_ORDER.get(a.level, 0) > _SEVERITY_ORDER.get(cur.level, 0):
+            current_by_identity[a.identity] = a
     new_tracked: Dict[str, dict] = {}
     messages: List[str] = []
 
