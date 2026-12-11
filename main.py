@@ -521,7 +521,9 @@ def check_aemet_avisos_rss() -> FetchResult:
                     level=level,
                     phenomenon=phenomenon,
                     zone=f"{province} — {zone}",
-                    raw_text=f"AEMET {province} — Nivel {level.upper()}: {phenomenon} en {zone}. {description}".strip(),
+                    raw_text=html.escape(
+                        f"AEMET {province} — Nivel {level.upper()}: {phenomenon} en {zone}. {description}".strip(), quote=False
+                    ),
                 )
             )
     return FetchResult(avisos=avisos, failed_scopes=frozenset(failed))
@@ -663,7 +665,7 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
                             level=color,
                             phenomenon=event,
                             zone=area_desc,
-                            raw_text=f"AEMET {area_desc} — Nivel {color.upper()}: {event}",
+                            raw_text=html.escape(f"AEMET {area_desc} — Nivel {color.upper()}: {event}", quote=False),
                         )
                     )
         return FetchResult(avisos=avisos)
@@ -1381,16 +1383,66 @@ def _build_message(title: str, lines: List[str], now: dt.datetime) -> str:
     return header + "\n" + "\n".join(lines)
 
 
+_TELEGRAM_PART_CHARS = 3800  # Telegram admite 4096; margen para la cabecera repetida y el «(i/n)»
+
+
+def _split_message(message: str, limit: int = _TELEGRAM_PART_CHARS) -> List[str]:
+    """Parte un mensaje largo en trozos de <= `limit` caracteres, SIEMPRE por líneas completas.
+
+    Antes notify.py lo TRUNCABA a 4096: en un episodio fuerte (8 puntos x varias horas x lluvia/viento)
+    el mensaje de puntos llegaba a ~20.000 caracteres, el usuario solo recibía el primer 20 % y el
+    resto quedaba anotado como «ya avisado». Cada trozo repite la cabecera (título + hora) y añade «(i/n)».
+    Un mensaje corto sale idéntico a antes."""
+    if len(message) <= limit:
+        return [message]
+    lines = message.split("\n")
+    title, stamp, body = lines[0], lines[1], lines[2:]
+    budget = limit - len(title) - len(stamp) - 20
+    parts: List[List[str]] = [[]]
+    size = 0
+    for line in body:
+        if len(line) > budget:
+            line = line[: budget - 1] + "…"
+        if parts[-1] and size + len(line) + 1 > budget:
+            parts.append([])
+            size = 0
+        parts[-1].append(line)
+        size += len(line) + 1
+    n = len(parts)
+    return [f"{title} ({i}/{n})\n{stamp}\n" + "\n".join(p) for i, p in enumerate(parts, 1)]
+
+
 def _notify_or_log(cfg: Config, message: str, dry_run: bool) -> bool:
     if dry_run:
         logger.info("[DRY-RUN] Mensaje que se habría enviado:\n%s", message)
         return False
     try:
-        send_telegram_message(cfg.telegram_token, cfg.telegram_chat_id, message)
+        for i, part in enumerate(_split_message(message)):
+            if i:
+                time.sleep(1.0)  # Telegram limita ~1 mensaje/s por chat
+            send_telegram_message(cfg.telegram_token, cfg.telegram_chat_id, part)
         return True
     except TelegramNotifyError as exc:
         logger.error("No se pudo notificar por Telegram: %s", exc)
         return False
+
+
+_LEVEL_ORDER = ("verde", "amarillo", "naranja", "rojo")
+
+
+def _levels_summary(avisos: List["AemetAviso"]) -> str:
+    """Recuento por nivel para el resumen del log, p.ej. ' (verde 12, amarillo 4)'.
+
+    Solo informativo: permite comparar AEMET RSS y AEMET API en igualdad (la API incluye
+    el nivel verde, que el RSS no lista). Devuelve '' si no hay avisos.
+    """
+    counts: Dict[str, int] = {}
+    for aviso in avisos:
+        counts[aviso.level] = counts.get(aviso.level, 0) + 1
+    if not counts:
+        return ""
+    ordered = [lvl for lvl in _LEVEL_ORDER if lvl in counts] + sorted(l for l in counts if l not in _LEVEL_ORDER)
+    return " (" + ", ".join(f"{lvl} {counts[lvl]}" for lvl in ordered) + ")"
 
 
 _SOURCE_LABELS = {
@@ -1844,10 +1896,11 @@ def run(cfg: Config, *, dry_run: bool) -> int:
         "Ejecución completada | AEMET RSS: %d avisos vistos%s, %d a notificar | AEMET API: %s | SAIH lluvia: %s | SAIH caudales: %s | SAIH embalses: %s | AEMET observaciones: %s | Open-Meteo: %s | "
         "%d líneas de puntos a notificar | Fuentes con fallo en esta ejecución: %s",
         len(rss.avisos),
-        f" (feeds caídos: {', '.join(sorted(rss.failed_scopes))})" if rss.failed else "",
+        _levels_summary(rss.avisos)
+        + (f" (feeds caídos: {', '.join(sorted(rss.failed_scopes))})" if rss.failed else ""),
         len(rss_messages),
         (
-            f"{len(api.avisos)} avisos vistos{' (FALLÓ)' if api.failed else ''}, {len(api_messages)} a notificar"
+            f"{len(api.avisos)} avisos vistos{_levels_summary(api.avisos)}{' (FALLÓ)' if api.failed else ''}, {len(api_messages)} a notificar"
             + (f", clave caduca en {int((key_expiry - now).total_seconds() // 86400)} d" if key_expiry and not key_expired else "")
             + (", CLAVE CADUCADA" if key_expired else "")
             if cfg.aemet_api_key and not api_skipped
