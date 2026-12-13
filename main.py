@@ -486,6 +486,60 @@ def _parse_aviso_title(title: str) -> Optional[Tuple[str, str, str]]:
     return level.lower(), phenomenon.strip(), zone.strip()
 
 
+# --- Vigencia de los avisos. AEMET deja en sus feeds/API el ÚLTIMO estado elaborado: un aviso cuya ventana ya
+# terminó puede seguir listado hasta que AEMET vuelva a elaborar (el 11-12-2026 el naranja acabó a las 23:59 y se
+# siguió «recordando» casi 24 h). Si se puede leer la hora de fin, un aviso caducado se ignora (=> RESUELTO).
+# Si NO se puede leer (formato raro, sin zona horaria...), el aviso se deja como activo: mejor de más que perderlo.
+# Interruptor sin tocar código: variable AEMET_IGNORE_EXPIRED=false.
+_RSS_TS = r"(\d{1,2}):(\d{2})\s+(\d{1,2})-(\d{1,2})-(\d{4})\s*(?:[A-Z]{3,4})?\s*\(UTC\s*([+-])(\d{1,2})(?::?(\d{2}))?\)"
+_RSS_WINDOW_RE = re.compile(r"\bde\s+" + _RSS_TS + r"\s+a\s+" + _RSS_TS, re.IGNORECASE)
+
+
+def _rss_window_end(description: str) -> Optional[dt.datetime]:
+    """Hora de fin del aviso leída del texto del RSS («… de 17:00 11-12-2026 CET (UTC+1) a 23:59 11-12-2026 CET (UTC+1)»).
+    Si hay varias ventanas, la más tardía. None si no se puede leer."""
+    ends: List[dt.datetime] = []
+    for found in _RSS_WINDOW_RE.finditer(description or ""):
+        g = found.groups()[8:16]
+        try:
+            offset = int(g[6]) * 60 + int(g[7] or 0)
+            tz = dt.timezone(dt.timedelta(minutes=-offset if g[5] == "-" else offset))
+            ends.append(dt.datetime(int(g[4]), int(g[3]), int(g[2]), int(g[0]), int(g[1]), tzinfo=tz))
+        except ValueError:
+            continue
+    return max(ends) if ends else None
+
+
+def _parse_cap_time(raw: Optional[str]) -> Optional[dt.datetime]:
+    """Fecha/hora ISO 8601 del CAP (<onset>, <expires>); None si falta, no se entiende o no trae zona horaria."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def _is_expired(end: dt.datetime, margin_minutes: float = 0.0) -> bool:
+    if os.environ.get("AEMET_IGNORE_EXPIRED", "true").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return dt.datetime.now(dt.timezone.utc) >= end + dt.timedelta(minutes=margin_minutes)
+
+
+def _window_text(onset: Optional[dt.datetime], expires: Optional[dt.datetime]) -> str:
+    if expires is None:
+        return ""
+    start = f"de {_format_local(onset)} " if onset is not None else ""
+    return f". Vigente {start}hasta {_format_local(expires)}"
+
+
+def _phenomenon_label(phenomenon: str) -> str:
+    """La API ya llama al fenómeno «Aviso de vientos…»: evita el «el aviso de Aviso de vientos» del RESUELTO."""
+    return phenomenon[len("aviso de "):] if phenomenon.lower().startswith("aviso de ") else phenomenon
+
+
 def check_aemet_avisos_rss() -> FetchResult:
     """Vía (a): todos los avisos activos por provincia vía RSS, sin filtrar por severidad.
 
@@ -514,6 +568,13 @@ def check_aemet_avisos_rss() -> FetchResult:
             if parsed is None:
                 continue  # p.ej. el ítem "Estado completo de avisos...", no es un aviso individual
             level, phenomenon, zone = parsed
+            window_end = _rss_window_end(description)
+            if window_end is not None and _is_expired(window_end, 1.0):
+                logger.info(
+                    "AEMET RSS: aviso caducado ignorado (%s — %s, nivel %s, terminó %s)",
+                    province, zone, level, _format_local(window_end),
+                )
+                continue
             identity = f"{province}::{phenomenon}::{zone}"
             avisos.append(
                 AemetAviso(
@@ -658,6 +719,15 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
                     if color is None:
                         continue
 
+                    onset = _parse_cap_time(info.findtext("cap:onset", default="", namespaces=ns))
+                    expires = _parse_cap_time(info.findtext("cap:expires", default="", namespaces=ns))
+                    if expires is not None and _is_expired(expires):
+                        logger.info(
+                            "AEMET API: aviso caducado ignorado (%s — %s, nivel %s, terminó %s)",
+                            area_desc, event, color, _format_local(expires),
+                        )
+                        continue
+
                     identity = f"{area_desc}::{event}"
                     avisos.append(
                         AemetAviso(
@@ -665,7 +735,9 @@ def check_aemet_avisos_api(api_key: str) -> FetchResult:
                             level=color,
                             phenomenon=event,
                             zone=area_desc,
-                            raw_text=html.escape(f"AEMET {area_desc} — Nivel {color.upper()}: {event}", quote=False),
+                            raw_text=html.escape(
+                                f"AEMET {area_desc} — Nivel {color.upper()}: {event}{_window_text(onset, expires)}", quote=False
+                            ),
                         )
                     )
         return FetchResult(avisos=avisos)
@@ -750,7 +822,7 @@ def _process_aemet_source(
                 new_tracked[identity] = prev  # no se puede confirmar: se conserva
                 continue
             messages.append(
-                f"✅ RESUELTO — {prev.get('zone', identity)}: el aviso de {prev.get('phenomenon', '')} "
+                f"✅ RESUELTO — {prev.get('zone', identity)}: el aviso de {_phenomenon_label(prev.get('phenomenon', ''))} "
                 f"(nivel {prev['level'].upper()}) ha finalizado."
             )
             # No se añade a new_tracked: se elimina del estado.
